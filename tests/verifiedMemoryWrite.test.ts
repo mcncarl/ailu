@@ -1,4 +1,7 @@
+import * as childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { setTimeout as nodeSetTimeout } from 'node:timers';
 
 import { vi } from 'vitest';
@@ -18,6 +21,11 @@ import {
   AiluMemoryRuntimeHandshakeError,
   type AiluMemoryRuntimeGateLike,
 } from '../src/memory/runtimeHandshake';
+
+vi.mock('node:child_process', async importOriginal => {
+  const original = await importOriginal<typeof import('node:child_process')>();
+  return { ...original, spawn: vi.fn(original.spawn) };
+});
 
 const proposalId = 'c'.repeat(32);
 const fencingToken = 17;
@@ -592,32 +600,29 @@ describe('verified Agent Memory write bridge', () => {
     expect(callOrder).toEqual(['first:start', 'first:end', 'second:start']);
   });
 
-  test('does not release the global queue until a timed-out process is actually killed', async () => {
-    const ignoresTerm = [
-      "process.on('SIGTERM', () => {});",
-      'setInterval(() => {}, 1000);',
-    ].join('');
-    const firstTransport = vi.fn(async (request: MemoryWriteTransportRequest) => (
-      runMemoryWriteProcess({
-        ...request,
-        args: ['-e', ignoresTerm, 'apply'],
-      })
-    ));
+  test('does not release the global queue until a timed-out process closes after SIGKILL', async () => {
+    // Control close independently from kill: neither a timeout nor a successful
+    // signal call proves teardown, and helper startup speed must not decide it.
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: vi.fn(() => true),
+    });
+    const spawn = vi.spyOn(childProcess, 'spawn')
+      .mockReturnValue(child as unknown as childProcess.ChildProcess);
+    const firstTransport = vi.fn(runMemoryWriteProcess);
     const secondTransport = vi.fn(async (_request: MemoryWriteTransportRequest) => (
       response(preparedPayload())
     ));
     const first = new VerifiedMemoryWriteService({
       executablePath: process.execPath,
       sessionId: 'ailu-timeout',
-      // Give Node enough time to install the SIGTERM handler before the
-      // timeout fires; otherwise a loaded test runner can terminate the
-      // helper before it reaches the behavior this test is meant to cover.
       applyTimeoutMs: 250,
       transport: firstTransport,
       runtimeGate: readyRuntimeGate(),
     });
     const second = serviceWith(secondTransport, 'ailu-after-timeout');
-    const startedAt = Date.now();
     let firstSettled = false;
 
     const firstOutcome = first.apply(preparedResult(), {
@@ -631,17 +636,25 @@ describe('verified Agent Memory write bridge', () => {
       },
     );
     const secondPromise = second.prepare(prepareInput);
-    await new Promise(resolve => nodeSetTimeout(resolve, 350));
+    try {
+      await vi.waitFor(() => expect(child.kill).toHaveBeenCalledWith('SIGTERM'));
+      expect(firstSettled).toBe(false);
+      expect(secondTransport).not.toHaveBeenCalled();
 
-    expect(firstSettled).toBe(false);
-    expect(secondTransport).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(child.kill).toHaveBeenCalledWith('SIGKILL'), { timeout: 2_000 });
+      expect(firstSettled).toBe(false);
+      expect(secondTransport).not.toHaveBeenCalled();
 
-    const firstError = await firstOutcome;
-    expect(firstError).toBeInstanceOf(MemoryWriteError);
-    expect(firstError).toMatchObject({ code: 'WRITE_PROCESS_TIMEOUT' });
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
-    await expect(secondPromise).resolves.toMatchObject({ status: 'prepared' });
-    expect(secondTransport).toHaveBeenCalledTimes(1);
+      child.emit('close', null, 'SIGKILL');
+      const firstError = await firstOutcome;
+      expect(firstError).toBeInstanceOf(MemoryWriteError);
+      expect(firstError).toMatchObject({ code: 'WRITE_PROCESS_TIMEOUT' });
+      await expect(secondPromise).resolves.toMatchObject({ status: 'prepared' });
+      expect(secondTransport).toHaveBeenCalledTimes(1);
+    } finally {
+      child.emit('close', null, 'SIGKILL');
+      spawn.mockRestore();
+    }
   }, 5_000);
 
   test('waits for teardown after terminating a process with oversized output', async () => {
